@@ -382,7 +382,7 @@ table.t th,table.t td {overflow-wrap:anywhere}
     <div class="nav-label">sections</div>
     <a class="nav-item" href="#section-1"><span class="sdot" id="dot1"></span>01 critical client flow</a>
     <a class="nav-item" href="#section-2"><span class="sdot" id="dot2"></span>02 systems inventory</a>
-    <a class="nav-item" href="#section-3"><span class="sdot" id="dot3"></span>03 consultation outcomes</a>
+    <a class="nav-item" href="#section-3"><span class="sdot" id="dot3"></span>03 consultation record</a>
     <a class="nav-item" href="#section-plan"><span class="sdot" id="dotp"></span>contract and mapping plan</a>
     <a class="nav-item" href="#section-4"><span class="sdot" id="dot4"></span>04 system library</a>
     <a class="nav-item" href="#section-approvals">approvals</a>
@@ -718,6 +718,7 @@ const PRECONSULT_URL = 'https://arinautomate.app.n8n.cloud/webhook/ops001-factua
 const API = 'https://arinautomate.app.n8n.cloud/webhook/ced-001-api';   // fixed: the session token is never sent to a user-supplied destination
 const API2 = '';  // s2 inventory assessment (optional, after a complete inventory)
 const API_S3 = 'https://arinautomate.app.n8n.cloud/webhook/ops001-s3-review';  // s3 pre-consultation review, ar|in only
+const API_REC = 'https://arinautomate.app.n8n.cloud/webhook/ops001-consultation-record';  // section 3, the consultation record
 let S3R = null;         // latest s3 review status (ar|in only); null until loaded
 let S3R_ERR = false;    // the review record could not be loaded
 const SLUG = new URLSearchParams(location.search).get('e') || '';
@@ -1177,11 +1178,21 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const fmt = t => t ? new Date(t).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
 const can = a => !!(D && D.actions && D.actions.indexOf(a) >= 0);
 const isAdmin = () => D && D.role === 'arin_admin';
-const token = () => { try { return sessionStorage.getItem(TKEY) || ''; } catch (e) { return ''; } };
-function setToken(t) { try { t ? sessionStorage.setItem(TKEY, t) : (sessionStorage.removeItem(TKEY), sessionStorage.removeItem(TKEY + ':email')); } catch (e) {} }
+// sign-in kept across tabs in this browser for the server's 12-hour session, cleared on sign-out (Lamine approved 2026-11-18).
+// localStorage, with this tab only as the fallback when the browser blocks it. the server still decides: an expired or refused token gives 401 and is cleared.
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const STORE = (() => { try { const k = '__arin_probe'; localStorage.setItem(k, '1'); localStorage.removeItem(k); return localStorage; } catch (e) { try { return sessionStorage; } catch (e2) { return null; } } })();
+const sget = k => { try { return STORE ? STORE.getItem(k) : null; } catch (e) { return null; } };
+const sset = (k, v) => { try { if (STORE) STORE.setItem(k, v); } catch (e) {} };
+const sdel = k => { try { if (STORE) STORE.removeItem(k); } catch (e) {} };
+const clearSession = () => { sdel(TKEY); sdel(TKEY + ':email'); sdel(TKEY + ':at'); };
+const token = () => { const t = sget(TKEY) || ''; if (!t) return ''; const at = Number(sget(TKEY + ':at') || 0); if (!at || Date.now() - at > SESSION_MS) { clearSession(); return ''; } return t; };
+function setToken(t) { if (t) { sset(TKEY, t); sset(TKEY + ':at', String(Date.now())); } else clearSession(); }
 // the email this session signed in with (verified by the 6-digit code). used only to label who added or changed a system.
-const meEmail = () => { try { return sessionStorage.getItem(TKEY + ':email') || ''; } catch (e) { return ''; } };
-function setMeEmail(v) { try { v ? sessionStorage.setItem(TKEY + ':email', v) : sessionStorage.removeItem(TKEY + ':email'); } catch (e) {} }
+const meEmail = () => sget(TKEY + ':email') || '';
+function setMeEmail(v) { if (v) sset(TKEY + ':email', v); else sdel(TKEY + ':email'); }
+// another tab signed out: this tab goes back to the sign-in view too
+window.addEventListener('storage', e => { try { if (e.key === TKEY && !e.newValue && D) { D = null; render(); } } catch (err) {} });
 function toast(text, err) { const m = document.getElementById('msg'); m.textContent = text; m.className = 'msg' + (err ? ' err' : ''); m.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = 'none', 4500); }
 
 async function call(action, args) {
@@ -1280,7 +1291,7 @@ async function applyOmission(id, fkey, label) {
   await resolveFinding(id, 'applied');
 }
 async function load() {
-  if (!token()) { D = null; PRECONSULT_GENERATION++; PRECONSULT_CACHE=null; PRECONSULT_PENDING=null; CCF_PRESENTATION_MAP=null; return render(); }
+  if (!token()) { D = null; REC = null; RECEDIT = null; RECNOTE = null; PRECONSULT_GENERATION++; PRECONSULT_CACHE=null; PRECONSULT_PENDING=null; CCF_PRESENTATION_MAP=null; return render(); }
   const r = await call('load');
   D = r.body && r.body.ok ? r.body : null;
   PRECONSULT_GENERATION++;
@@ -1288,6 +1299,8 @@ async function load() {
   PRECONSULT_PENDING = null;
   CCF_PRESENTATION_MAP = null;
   S3R = null; S3R_ERR = false;
+  REC = null; RECSAID = '';
+  if (D) loadRecord();
   if (D && isAdmin()) loadReview();
   // client-facing AI inventory review retired; do not call live ced-002.
   // the shared deterministic package replaces the old AI findings brief in this stage.
@@ -1358,7 +1371,7 @@ function header() {
 }
 function band() {
   const d = deal();
-  if (!d) return `<div class="band"><span class="muted">no deal yet. ar|in opens one after the consultation.</span></div>`;
+  if (!d) return `<div class="band"><span class="muted">no deal yet. one is opened only when the client confirms a consultation record that says proceed.</span></div>`;
   const p = d.pipeline || {};
   const acts = (d.open_actions || []).map(a => `<span class="chip warn">${esc(ACTION_LABEL[a.type] || a.type)}${a.system_id ? ' · ' + esc(a.system_id) : ''}${a.due_on ? ' · due ' + esc(a.due_on) : ''}</span>`).join('');
   return `<div class="band"><div class="fl">progress</div>${PIPE.map(([k, l]) => `<span class="chip ${p[k] ? 'done' : ''}">${p[k] ? '✓ ' : ''}${esc(l)}</span>`).join('')}
@@ -1847,27 +1860,215 @@ function s2() {
     ${gap ? `<p class="gap" style="margin-top:6px">${gap} then you can confirm.</p>` : ''}</div>
     <div class="sec-foot"><div class="fl">confirmation</div>${conf.s2_confirmed_at ? `<span class="ok">confirmed ${fmt(conf.s2_confirmed_at)}${conf.s2_confirmed_name ? ' by ' + esc(conf.s2_confirmed_name) : ''}${openItems ? ` · ${openItems} open item${openItems > 1 ? 's' : ''} carried to the consultation` : ''}</span>${openItems ? '<div class="muted" style="margin-top:4px">confirmed as a coverage list with open items — not a full assessment. the open items are resolved with ar|in.</div>' : ''}${savedTodo ? `<div class="gap" style="margin-top:4px">confirmed ${fmt(conf.s2_confirmed_at)} · ${savedTodo} activit${savedTodo > 1 ? 'ies are' : 'y is'} not classified under the current checklist.${edit ? ' open the activity and give it a status.' : ''}</div>` : ''}` :
       (can('section_confirm') && s ? `${conf.s1_confirmed_at ? '<input class="fi" id="confirm-name-2" placeholder="type your name to confirm" style="max-width:260px;display:inline-block;margin-right:8px">' : ''}<button class="btn" id="confirm-2-btn" data-act="confirm-2" data-base-ok="${conf.s1_confirmed_at && complete ? '1' : '0'}" ${conf.s1_confirmed_at && complete ? '' : 'disabled'}>confirm your business is fully covered</button> ${!conf.s1_confirmed_at ? '<span class="muted">confirm section 1 first</span>' : (!coverageComplete ? '<span class="muted">classify every activity and confirm the complete list first</span>' : (!ownersComplete ? '<span class="muted">save a name and a role for every area first. still needed for: ' + esc(savedOwnersMissing.join(', ')) + '</span>' : ''))}` : '<span class="muted">not confirmed yet</span>')}
-    ${brief}
-    ${can('consultation_complete') && !deal() ? `<div class="sub arin-only" style="margin-top:14px"><h4>after the consultation<span class="arin-tag">ar|in only</span></h4>
-      <div class="row"><input class="fi" style="max-width:220px" id="deal-id" placeholder="HubSpot deal id"><button class="btn arin" data-act="consult-done">consultation completed, open section 3</button></div></div>` : ''}</div>`;
+    ${brief}</div>`;
   return sectionShell('section-2', 2, 'systems inventory', 'a complete coverage list of what your business does, before the consultation', conf.s2_confirmed_at ? 'confirmed' : (s ? 'in progress' : 'not started'), conf.s2_confirmed_at ? 'so' : (s ? 'ip' : ''), body);
 }
+// ---------------- section 3: the consultation record (CONS_01) ----------------
+// ar|in writes and sends it. the client sees only what was sent. the database decides who may do what.
+let REC = null;          // what the database showed: null = loading, { failed: true } = could not read
+let RECEDIT = null;      // ar|in's unsaved changes
+let RECNOTE = null;      // the client's change request box: null = closed, text = open
+let RECSAID = '';        // the problem lines of the last attempt
+let RECHUB = null;       // ar|in only: where the HubSpot update stands
+let RECSCOPE = null;     // ar|in only: the systems for the proposal, after a confirmed proceed
+const MSG_REC = {
+  loading: 'loading the record.',
+  failLoad: 'we could not load the record. refresh the page. if it fails again, write to support@arinautomate.ai.',
+  before: 'ar|in writes this record after your consultation and sends it to you.',
+  failSave: 'we could not save the record. nothing was changed. try again.',
+  failSend: 'we could not send the record. nothing was changed. try again.',
+  failConfirm: 'we could not save your confirmation. nothing was changed. try again. if it fails again, write to support@arinautomate.ai.',
+  failNote: 'we could not send your note. nothing was changed. try again. if it fails again, write to support@arinautomate.ai.',
+  conflict: 'a newer version exists. the record has been reloaded. check it, then try again.',
+  nothing: 'this record changed. it has been reloaded. read it again.',
+  saved: 'record saved. the client does not see it until you send it.',
+  saveFirst: 'save the record first, so you send what is saved.',
+  confirmed: 'record confirmed.',
+  noteSent: 'we sent your note to ar|in. we will update the record and send it back to you.',
+  noteEmpty: 'write what should change, then press send.',
+  again: 'trying again. refresh the page in a few minutes.',
+  failAgain: 'we could not start it again. nothing was changed. try again.'
+};
+const recDay = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d || '')); return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }) : ''; };
+
+async function callRec(action, args) {
+  const form = new URLSearchParams();
+  form.set('action', action); form.set('slug', SLUG); form.set('token', token()); form.set('args', JSON.stringify(args || {}));
+  let r; try { r = await fetch(API_REC, { method: 'POST', body: form }); } catch (e) { return { status: 0, body: {} }; }
+  let body = {}; try { body = await r.json(); } catch (e) {}
+  if (r.status === 401) { setToken(''); D = null; render(); }
+  return { status: r.status, body: body || {} };
+}
+async function loadRecord() {
+  const mine = token(); if (!mine) return;
+  const r = await callRec('record_view');
+  if (token() !== mine || !D) return;
+  REC = r.status === 200 && r.body.ok === true ? r.body : { failed: true };
+  RECHUB = null; RECSCOPE = null;
+  if (REC.view === 'arin' && REC.status === 'confirmed') {
+    const s = await callRec('record_scope');
+    if (token() !== mine || !D) return;
+    RECSCOPE = s.status === 200 && s.body.ok === true && s.body.applicable ? s.body : null;
+  }
+  if (REC.view === 'arin' && REC.status) {
+    const h = await callRec('record_hubspot');
+    if (token() !== mine || !D) return;
+    RECHUB = h.status === 200 && h.body.ok === true ? h.body : null;
+  }
+  render();
+}
+function recContent() {
+  if (RECEDIT) return RECEDIT;
+  const c = (REC && REC.record && REC.record.content) || {};
+  return { decision: c.decision || '', why: c.why || '', risks: [0, 1, 2].map(i => (c.risks || [])[i] || ''), open_items: c.open_items || '', next_step: c.next_step || '', next_step_date: c.next_step_date || '' };
+}
+function recBind(el) {
+  const k = el.getAttribute('data-rec');
+  if (k === 'note') { RECNOTE = el.value; return; }
+  const c = recContent(); const next = Object.assign({}, c, { risks: c.risks.slice() });
+  if (k.indexOf('risk') === 0) next.risks[+k.slice(4)] = el.value; else next[k] = el.value;
+  RECEDIT = next;
+}
+document.addEventListener('input', e => { if (e.target.getAttribute && e.target.getAttribute('data-rec')) recBind(e.target); });
+document.addEventListener('change', e => { if (e.target.getAttribute && e.target.getAttribute('data-rec')) recBind(e.target); });
+window.addEventListener('beforeunload', e => { if (D && RECEDIT) { e.preventDefault(); e.returnValue = ''; } });
+
+function recProblems(r, fallback) {
+  RECSAID = (r.body && r.body.problems && r.body.problems.length) ? r.body.problems.join(' ') : '';
+  toast(RECSAID || fallback, true);
+}
+async function recordAction(a) {
+  RECSAID = '';
+  const version = REC && REC.record ? REC.record.version : 0;
+  const name = (REC && REC.business_name) || '';
+  const moved = async r => { const e = r.body && r.body.error; if (e === 'conflict' || e === 'nothing to confirm') { toast(e === 'conflict' ? MSG_REC.conflict : MSG_REC.nothing, true); await loadRecord(); return true; } return false; };
+  if (a === 'rec-save') {
+    const c = recContent();
+    const r = await callRec('record_save', { content: c, version });
+    if (r.body.ok === true) { RECEDIT = null; toast(MSG_REC.saved); return loadRecord(); }
+    if (await moved(r)) return;     // the unsaved text stays in the boxes
+    recProblems(r, MSG_REC.failSave); return render();
+  }
+  if (a === 'rec-send') {
+    if (RECEDIT) { toast(MSG_REC.saveFirst, true); return; }
+    const proceed = REC.record.content.decision === 'proceed';
+    const r = await callRec('record_send', { version });
+    if (r.body.ok === true) { toast(proceed ? `sent. ${name} gets an email within a few minutes asking them to confirm.` : `sent. ${name} gets an email within a few minutes with the record to read.`); return loadRecord(); }
+    if (await moved(r)) return;
+    recProblems(r, MSG_REC.failSend); return render();
+  }
+  if (a === 'rec-hub-again') {
+    const r = await callRec('record_hubspot_again');
+    if (r.body.ok === true) { toast(MSG_REC.again); return loadRecord(); }
+    toast(MSG_REC.failAgain, true); return loadRecord();
+  }
+  if (a === 'rec-scope-reviewed') {
+    const r = await callRec('record_scope_reviewed', { version: RECSCOPE && RECSCOPE.version });
+    if (r.body.ok === true) { toast('scope reviewed.'); return loadRecord(); }
+    toast('we could not save the review. nothing was changed. try again.', true); return loadRecord();
+  }
+  if (a === 'rec-confirm') {
+    const r = await callRec('record_confirm', { version });
+    if (r.body.ok === true) { toast(MSG_REC.confirmed); return loadRecord(); }
+    if (await moved(r)) return;
+    toast(MSG_REC.failConfirm, true); return;
+  }
+  if (a === 'rec-ask') { RECNOTE = RECNOTE === null ? '' : RECNOTE; return render(); }
+  if (a === 'rec-ask-close') { RECNOTE = null; return render(); }
+  if (a === 'rec-ask-send') {
+    const note = String(RECNOTE || '').trim();
+    if (!note) { toast(MSG_REC.noteEmpty, true); return; }
+    const r = await callRec('record_ask_change', { version, note });
+    if (r.body.ok === true) { RECNOTE = null; toast(MSG_REC.noteSent); return loadRecord(); }
+    if (await moved(r)) return;
+    recProblems(r, MSG_REC.failNote); return;
+  }
+}
+
+function recRead(c) {
+  const row = (label, html) => `<div class="fr"><div class="fl">${label}</div><div>${html}</div></div>`;
+  const text = v => esc(v).replace(/\n/g, '<br>');
+  return row('decision', esc(c.decision)) + row('why', text(c.why)) +
+    row('the risks you named, in your words', (c.risks || []).map(x => `<div>${text(x)}</div>`).join('')) +
+    (c.open_items ? row('open items', text(c.open_items)) : '') +
+    row('next step and date', `${text(c.next_step)}<br>${esc(recDay(c.next_step_date))}`);
+}
+function recForm() {
+  const c = recContent();
+  const opt = v => `<option value="${v}" ${c.decision === v ? 'selected' : ''}>${v || 'choose'}</option>`;
+  const area = (k, v, max) => `<textarea class="fi" data-rec="${k}" maxlength="${max}">${esc(v)}</textarea>`;
+  return `<div class="fr"><div class="fl">decision</div><select class="fi" style="max-width:220px" data-rec="decision">${['', 'proceed', 'not now', 'no fit'].map(opt).join('')}</select></div>` +
+    `<div class="fr"><div class="fl">why</div>${area('why', c.why, 2000)}</div>` +
+    `<div class="fr"><div class="fl">the risks the owner named, in their words (1 to 3)</div>${[0, 1, 2].map(i => `<input class="fi" style="margin-bottom:6px" data-rec="risk${i}" maxlength="300" value="${esc(c.risks[i])}">`).join('')}</div>` +
+    `<div class="fr"><div class="fl">open items</div>${area('open_items', c.open_items, 4000)}</div>` +
+    `<div class="fr"><div class="fl">next step</div><input class="fi" data-rec="next_step" maxlength="500" value="${esc(c.next_step)}"></div>` +
+    `<div class="fr"><div class="fl">date of the next step</div><input class="fi" type="date" style="max-width:220px" data-rec="next_step_date" value="${esc(c.next_step_date)}"></div>`;
+}
+function recHubLine() {
+  const h = RECHUB;
+  if (!h || !h.kind) return '';
+  const deal = h.kind === 'deal';
+  if (h.state === 'done') return `<div class="ok" style="margin-top:6px">${deal ? `HubSpot deal ${esc(h.deal_id)} linked. <a href="https://app.hubspot.com/contacts/46810455/deal/${esc(h.deal_id)}" target="_blank" rel="noopener">open the deal</a>` : 'HubSpot contact updated. no deal was created.'}</div>`;
+  const text = h.state === 'failed' ? `${deal ? 'the HubSpot deal is not linked' : 'the HubSpot contact is not updated'}. ${h.why || ''}.` : (deal ? 'the HubSpot deal is not linked yet. it follows by itself once the deal link is switched on.' : 'updating the HubSpot contact.');
+  return `<div class="${h.state === 'failed' ? 'gap' : 'muted'}" style="margin-top:6px">${esc(text)}</div>` +
+    (h.state === 'failed' ? `<button class="btn arin" data-act="rec-hub-again" style="margin-top:6px">${deal ? 'link the deal again' : 'update the contact again'}</button>` : '');
+}
+function recScope() {
+  const s = RECSCOPE;
+  if (!s) return '';
+  if (s.problem) return '<div class="sec-body"><p class="gap">the systems for the proposal cannot be listed: section 2 is not confirmed.</p></div>';
+  const one = l => `<div>${esc(l.system_name)} · ${esc(l.status || 'status not known')} · ${esc(Array.isArray(l.software) ? l.software.join(', ') : (l.software || 'software not known'))}</div>`;
+  return `<div class="sec-body"><div class="fl">systems for the proposal (${s.lines.length}, from section 2)</div>${s.lines.map(one).join('')}
+    <p class="note">${s.open_items.length ? `${s.open_items.length} answers are still open. ` : ''}no prices are approved yet, so no proposal is sent from here.</p>
+    ${s.reviewed_at ? `<p class="ok">scope reviewed by ${esc(s.reviewed_by)} on ${fmt(s.reviewed_at)}.</p>` : '<button class="btn arin" data-act="rec-scope-reviewed">scope reviewed</button>'}</div>`;
+}
+function recArin() {
+  const v = REC, rec = v.record, name = esc(v.business_name || '');
+  const lr = v.last_response;
+  const lines = [];
+  if (v.status === 'changes_asked' && lr && lr.kind === 'changes_asked') lines.push(`<p class="gap">${name} asked for a change: "${esc(lr.note)}". update the record and send it again.</p>`);
+  if (v.status !== 'confirmed' && lr && lr.kind === 'confirmed' && rec && lr.version < rec.version) lines.push(`<p class="gap">you changed the record after ${name} confirmed it. they must confirm it again.</p>`);
+  if (v.status === 'being_written' && v.client_sees_version) lines.push(`<p class="muted">${name} still sees version ${v.client_sees_version} until you send the new one.</p>`);
+  if (v.status === 'confirmed' && v.confirmed) lines.push(`<p class="ok">confirmed by ${esc(v.confirmed.by)} on ${fmt(v.confirmed.at)}.</p>`);
+  const proceed = rec && rec.content.decision === 'proceed';
+  const sent = v.sent_version && rec && v.sent_version === rec.version && v.status !== 'changes_asked';
+  const body = `<div class="sec-body"><p class="note">ar|in writes this record after the consultation. the client sees it only when you send it. no systems and no prices go here.</p>${lines.join('')}${recForm()}
+    ${RECSAID ? `<p class="gap">${esc(RECSAID)}</p>` : ''}
+    <div class="row"><button class="btn arin" data-act="rec-save">save the record</button>${rec ? `<span class="muted">version ${rec.version} · saved ${fmt(rec.saved_at)}</span>` : '<span class="muted">not saved yet</span>'}</div></div>
+    <div class="sec-foot"><div class="fl">status: ${esc(v.status_text || 'not started')}</div>
+      ${rec && !sent && v.status !== 'confirmed' ? `<button class="btn arin" data-act="rec-send">send to ${name}${proceed ? ' to confirm' : ''}</button>` : ''}
+      ${v.sent_at ? `<div class="muted" style="margin-top:6px">sent ${fmt(v.sent_at)}</div>` : ''}${recHubLine()}</div>${recScope()}`;
+  return { body, badge: v.status_text || 'not started', cls: v.status === 'confirmed' ? 'so' : (v.status ? 'ip' : '') };
+}
+function recClient() {
+  const v = REC, rec = v.record;
+  if (!rec) return { body: `<div class="lock-notice">${MSG_REC.before}</div>`, badge: 'not sent yet', cls: '', locked: true };
+  const c = rec.content, lr = v.last_response;
+  const lines = [];
+  const appr = D.role === 'client_approver';
+  if (v.status === 'waiting_client_confirm' && lr && lr.kind === 'confirmed' && lr.version < rec.version) lines.push('ar|in changed the record after you confirmed it. please read it again and confirm.');
+  if (v.status === 'confirmed' && v.confirmed) lines.push(appr && v.confirmed.by === D.me.name
+    ? `you confirmed this record on ${fmt(v.confirmed.at)}. ar|in will contact you about the next step.`
+    : `${v.confirmed.by} confirmed this record on ${fmt(v.confirmed.at)}.`);
+  if (v.status === 'sent_to_read' && c.decision === 'not now') lines.push(`ar|in sent you this record on ${fmt(rec.sent_at)}. ar|in will contact you on ${recDay(c.next_step_date)}. if anything is not right, press "ask for a change".`);
+  if (v.status === 'sent_to_read' && c.decision === 'no fit') lines.push(`ar|in sent you this record on ${fmt(rec.sent_at)}. thank you for your time. if anything is not right, press "ask for a change".`);
+  if (v.status === 'changes_asked') lines.push(MSG_REC.noteSent);
+  const ask = v.can_ask_change ? (RECNOTE === null
+    ? '<button class="btn" data-act="rec-ask">ask for a change</button>'
+    : `<div class="fr" style="margin-top:10px"><div class="fl">what should change?</div><textarea class="fi" data-rec="note" maxlength="2000">${esc(RECNOTE)}</textarea></div><button class="btn" data-act="rec-ask-send">send</button> <button class="btn" data-act="rec-ask-close">cancel</button>`) : '';
+  const body = `<div class="sec-body">${recRead(c)}</div>
+    <div class="sec-foot"><div class="fl">status: ${esc(v.status_text)}</div>${lines.map(x => `<p style="margin-bottom:8px">${esc(x)}</p>`).join('')}
+      ${v.can_confirm ? '<button class="btn" data-act="rec-confirm" style="margin-right:8px">confirm this record</button>' : ''}${ask}</div>`;
+  return { body, badge: v.status_text, cls: v.status === 'confirmed' ? 'so' : 'ip' };
+}
 function s3() {
-  const d = deal();
-  if (!d) return sectionShell('section-3', 3, 'consultation outcomes', 'scope and pricing assumptions agreed in the consultation', 'locked', '', '<div class="lock-notice">opens after ar|in marks the consultation complete.</div>', true);
-  const s = sec('3'); const c = EDIT.s3 || (s && s.content) || {};
-  const s3 = d.section3 || {};
-  const edit = can('save_section:3');
-  const status = s3.reviewed_at && !s3.changed_since_confirmation ? 'confirmed and released for pricing' : (s3.confirmed_at && !s3.changed_since_confirmation ? 'confirmed, waiting for ar|in review' : (s3.changed_since_confirmation ? 'changed since confirmation' : (s ? 'drafted' : 'not started')));
-  const body = `<div class="sec-body"><p class="note">ar|in records the systems in scope and the assumptions the quote is based on. the client confirms. the proposal is priced only on the confirmed version.</p>
-    <div class="fr"><div class="fl">systems in scope <span class="muted">(one per line, with a short id)</span></div><textarea class="fi" data-bind="s3.scope_text" ${edit ? '' : 'readonly'} style="min-height:80px">${esc(c.scope_text)}</textarea></div>
-    <div class="fr"><div class="fl">pricing assumptions</div><textarea class="fi" data-bind="s3.assumptions" ${edit ? '' : 'readonly'}>${esc(c.assumptions)}</textarea></div>
-    <div class="row">${edit ? '<button class="btn arin" data-act="save-s3">save section 3</button>' : ''}${savedLine(s)}</div></div>
-    <div class="sec-foot"><div class="fl">status: ${esc(status)}</div>
-      ${can('section3_confirm') && s && (!s3.confirmed_at || s3.changed_since_confirmation) ? '<button class="btn" data-act="confirm-3">confirm scope and assumptions</button>' : ''}
-      ${can('section3_review') && s3.confirmed_at && !s3.changed_since_confirmation && !s3.reviewed_at ? '<button class="btn arin" data-act="review-3">reviewed, release to pricing</button>' : ''}
-      ${s3.confirmed_at ? `<div class="muted" style="margin-top:6px">confirmed ${fmt(s3.confirmed_at)}${s3.reviewed_at ? ' · reviewed by ar|in ' + fmt(s3.reviewed_at) : ''}</div>` : ''}</div>`;
-  return sectionShell('section-3', 3, 'consultation outcomes', 'scope and pricing assumptions agreed in the consultation', status, s3.reviewed_at ? 'so' : 'ip', body);
+  const name = (REC && REC.business_name) || '';
+  const title = name ? `consultation record for ${esc(name)}` : 'consultation record';
+  const sub = 'what was decided in the consultation';
+  const out = !REC ? { body: `<div class="lock-notice">${MSG_REC.loading}</div>`, badge: 'loading', cls: '' }
+    : REC.failed ? { body: `<div class="lock-notice">${MSG_REC.failLoad}</div>`, badge: 'not loaded', cls: '' }
+    : REC.view === 'arin' ? recArin() : recClient();
+  return sectionShell('section-3', 3, title, sub, out.badge, out.cls, out.body, out.locked);
 }
 function planSection() {
   const d = deal();
@@ -1963,7 +2164,7 @@ function dots() {
   if (!D) return;
   const c = D.authoritative.confirmations || {}, d = deal();
   set('dot1', c.s1_confirmed_at ? 'done' : 'active'); set('dot2', c.s2_confirmed_at ? 'done' : (c.s1_confirmed_at ? 'active' : ''));
-  set('dot3', d && d.section3 && d.section3.reviewed_at ? 'done' : (d ? 'active' : ''));
+  set('dot3', REC && REC.status === 'confirmed' ? 'done' : (REC && REC.status ? 'active' : ''));
   set('dotp', d && d.mapping_plan_agreed_at ? 'done' : (d && d.signed_at ? 'active' : ''));
   set('dot4', d && d.library_completed_at ? 'done' : (d && d.deposit_verified ? 'active' : ''));
 }
@@ -2141,7 +2342,7 @@ document.addEventListener('click', async e => {
     if (a === 'si-send') { SIGN.email = val('si-email'); const r = await call('request_code', { email: SIGN.email }); if (r.status === 200) { SIGN.stage = 'code'; render(); } else toast('try again', true); }
     else if (a === 'si-back') { SIGN.stage = 'email'; render(); }
     else if (a === 'si-verify') { const codeInput = String(val('si-code') || '').trim(); const normalizedCode = /^[0-9]{1,6}$/.test(codeInput) ? codeInput.padStart(6, '0') : codeInput; const r = await call('verify_code', { email: SIGN.email, code: normalizedCode }); if (r.body.ok) { setToken(r.body.session_token); setMeEmail(String(SIGN.email || '').trim().toLowerCase()); SIGN.stage = 'email'; await load(); } else toast('that code did not work', true); }
-    else if (a === 'sign-out') { await call('sign_out'); setToken(''); D = null; PRECONSULT_GENERATION++; PRECONSULT_CACHE=null; PRECONSULT_PENDING=null; CCF_PRESENTATION_MAP=null; render(); }
+    else if (a === 'sign-out') { try { await call('sign_out'); } catch (e) {} setToken(''); D = null; REC = null; RECEDIT = null; RECNOTE = null; PRECONSULT_GENERATION++; PRECONSULT_CACHE=null; PRECONSULT_PENDING=null; CCF_PRESENTATION_MAP=null; render(); }
     else if (a === 'save-s1') await saveSection(1);
     else if (a === 'save-s2') await saveSection(2);
     else if (a === 'inv-status') invSetStatus(t.getAttribute('data-k'), t.getAttribute('data-v'));
@@ -2162,13 +2363,10 @@ document.addEventListener('click', async e => {
       addCustom(fk,name?name.value:'',{type:kind,stage});
     }
     else if (a === 'cust-remove') invRemove(t.getAttribute('data-k'));
-    else if (a === 'save-s3') await saveSection(3);
+    else if (a.indexOf('rec-') === 0) await recordAction(a);
     else if (a === 's3-mark') await markReviewed();
     else if (a === 'confirm-1') { const nm = val('confirm-name-1'); if (!nm) { toast('type your name to confirm', true); } else await act('section_confirm', { section: '1', name: nm }, 'section 1 confirmed'); }
     else if (a === 'confirm-2') { const nm = val('confirm-name-2'); if (!nm) { toast('type your name to confirm', true); } else await act('section_confirm', { section: '2', name: nm }, 'section 2 confirmed'); }
-    else if (a === 'consult-done') await act('consultation_complete', { deal_id: val('deal-id') }, 'consultation complete');
-    else if (a === 'confirm-3') await act('section3_confirm', { deal_id: d.deal_id }, 'scope confirmed');
-    else if (a === 'review-3') await act('section3_review', { deal_id: d.deal_id }, 'released to pricing');
     else if (a === 'kickoff') await act('kickoff_record', { deal_id: d.deal_id, review_day: val('ko-day'), review_time: val('ko-time') }, 'kickoff recorded');
     else if (a === 'add-person') await act('participant_add', { email: val('pa-email'), name: val('pa-name'), role: val('pa-role'), systems: val('pa-systems').split(',').map(x => x.trim()).filter(Boolean) }, 'person added');
     else if (a === 'set-arin-approver') await act('approver_set', { participant_id: val('ap-arin'), party: 'arin', kind: 'approver', notice_ref: '' }, 'ar|in approver set');
